@@ -19,6 +19,11 @@ function _mergeAllOf(
     return cached;
   }
 
+  // Mark as in-flight before resolving so that any re-entrant call for the
+  // same fragment (via a child→parent→child allOf/oneOf cycle) returns the
+  // unmerged fragment rather than recursing infinitely.
+  seen.set(fragment, fragment);
+
   const merged = resolveAllOf(fragment, {
     deep: false,
     resolvers: resolveAllOf.stoplightResolvers,
