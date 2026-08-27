@@ -6,18 +6,21 @@ import type { WalkerRefResolver, WalkingOptions } from '../walker/types';
 
 const resolveAllOf = require('@stoplight/json-schema-merge-allof');
 
-const store = new WeakMap<WalkerRefResolver, WeakMap<SchemaFragment, string[]>>();
-
 function _mergeAllOf(
   fragment: SchemaFragment,
   path: string[],
   resolveRef: WalkerRefResolver | null,
   seen: WeakMap<SchemaFragment, SchemaFragment>,
+  resolvedInPriorIterations: Set<string> | null,
 ): SchemaFragment {
   const cached = seen.get(fragment);
   if (cached !== void 0) {
     return cached;
   }
+
+  // Track $refs resolved in THIS iteration so we can add them to
+  // resolvedInPriorIterations after the call completes.
+  const refsThisIteration = resolvedInPriorIterations !== null ? new Set<string>() : null;
 
   const merged = resolveAllOf(fragment, {
     deep: false,
@@ -33,35 +36,25 @@ function _mergeAllOf(
               throw new ResolvingError('Circular reference detected');
             }
 
-            const allRefs = store.get(resolveRef)!;
-            let schemaRefs = allRefs.get(fragment);
-
-            if (schemaRefs === void 0) {
-              schemaRefs = [$ref];
-              allRefs.set(fragment, schemaRefs);
-            } else if (schemaRefs.includes($ref)) {
-              const resolved = resolveRef(null, $ref);
-              return 'allOf' in resolved ? _mergeAllOf(resolved, path, resolveRef, seen) : resolved;
-            } else {
-              schemaRefs.push($ref);
+            // A $ref seen in a prior do-while iteration means the chain is
+            // circular (e.g. A→B→A). Throw instead of looping forever.
+            if (resolvedInPriorIterations?.has($ref) === true) {
+              throw new ResolvingError('Circular reference detected');
             }
 
-            const resolved = resolveRef(null, $ref);
-
-            if (Array.isArray(resolved.allOf)) {
-              for (const member of resolved.allOf) {
-                const index = schemaRefs.indexOf(member.$ref);
-                if (typeof member.$ref === 'string' && index !== -1 && index !== schemaRefs.lastIndexOf(member.$ref)) {
-                  throw new ResolvingError('Circular reference detected');
-                }
-              }
-            }
-
-            return resolved;
+            refsThisIteration?.add($ref);
+            return resolveRef(null, $ref);
           },
         }
       : null),
   });
+
+  // Promote this iteration's refs so the next iteration can detect cycles.
+  if (resolvedInPriorIterations !== null && refsThisIteration !== null) {
+    for (const ref of refsThisIteration) {
+      resolvedInPriorIterations.add(ref);
+    }
+  }
 
   seen.set(fragment, merged);
   return merged;
@@ -73,13 +66,13 @@ export function mergeAllOf(
   walkingOptions: WalkingOptions,
   seen: WeakMap<SchemaFragment, SchemaFragment>,
 ) {
-  if (walkingOptions.resolveRef !== null && !store.has(walkingOptions.resolveRef)) {
-    store.set(walkingOptions.resolveRef, new WeakMap());
-  }
+  // One set shared across all do-while iterations; grows monotonically so any
+  // $ref seen in iteration N will be detected as circular in iteration N+1.
+  const resolvedInPriorIterations = walkingOptions.resolveRef !== null ? new Set<string>() : null;
 
   let merged = fragment;
   do {
-    merged = _mergeAllOf(merged, path, walkingOptions.resolveRef, seen);
+    merged = _mergeAllOf(merged, path, walkingOptions.resolveRef, seen, resolvedInPriorIterations);
   } while ('allOf' in merged);
 
   return merged;
